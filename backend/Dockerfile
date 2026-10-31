@@ -22,7 +22,7 @@ FROM eclipse-temurin:21-jre-jammy
 
 # Install curl and ca-certificates for health checks and outbound HTTPS APIs
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates && \
+    apt-get install -y --no-install-recommends curl ca-certificates libreoffice-writer libreoffice-calc libreoffice-impress && \
     rm -rf /var/lib/apt/lists/*
 
 # Create dedicated non-root application user and group (UID 1001)

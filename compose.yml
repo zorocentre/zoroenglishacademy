@@ -74,7 +74,7 @@ services:
       # Payment Gateway (Razorpay Live)
       - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID}
       - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET}
-      - RAZORPAY_WEBHOOK_SECRET=${RAZORPAY_WEBHOOK_SECRET}
+      - RAZORPAY_WEBHOOK_SECRET=${RAZORPAY_WEBHOOK_SECRET:-}
 
       # Email Service (AWS SES SMTP)
       - AWS_SES_HOST=${AWS_SES_HOST}
@@ -83,6 +83,12 @@ services:
       - AWS_SES_PASSWORD=${AWS_SES_PASSWORD}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-noreply@zoroenglish.com}
       - AWS_SES_FROM_NAME=${AWS_SES_FROM_NAME:-Zoro Academy}
+
+      # Email Provider (Brevo)
+      - EMAIL_PROVIDER=${EMAIL_PROVIDER:-}
+      - BREVO_API_KEY=${BREVO_API_KEY:-}
+      - EMAIL_SENDER_EMAIL=${EMAIL_SENDER_EMAIL:-}
+      - EMAIL_SENDER_NAME=${EMAIL_SENDER_NAME:-}
 
       # Application Operational Configurations
       - SCHEDULE_RESOURCES_UNLOCK_MINUTES=${SCHEDULE_RESOURCES_UNLOCK_MINUTES:-30}
@@ -108,7 +114,7 @@ services:
 volumes:
   # Stores PostgreSQL database clusters across container lifecycle
   postgres_data:
-    name: zoro_postgres_data
+    name: zoro_postgres_data_fresh_20261030
   # Stores local file uploads or fallback files across container lifecycle
   backend_uploads:
     name: zoro_backend_uploads
