@@ -302,13 +302,13 @@ function ProtectedRoute({ allowedRoles, portalType, children }) {
       return <Navigate to="/trainer" replace />;
     }
     if (currentRole === 'STUDENT' && !hasCompetition) {
-      return <Navigate to="/student" replace />;
+      return <Navigate to={hasLearning ? '/student' : '/competitions'} replace />;
     }
   }
 
-  // Learning portal: competition-only students cannot enter
-  if (portalType === 'learning' && currentRole === 'STUDENT' && !hasLearning && hasCompetition) {
-    return <Navigate to="/competition" replace />;
+  // Learning portal: students without learning entitlement cannot enter
+  if (portalType === 'learning' && currentRole === 'STUDENT' && !hasLearning) {
+    return <Navigate to={hasCompetition ? '/competition' : '/'} replace />;
   }
 
   return children;
@@ -595,15 +595,21 @@ function AppRoutes() {
         navigate('/competition');
         return;
       }
-      navigate('/student');
+      if (hasLearning) {
+        navigate('/student');
+        return;
+      }
+      navigate('/competitions');
       return;
     } catch (e) {
       if (loggedUser?.hasCourseEnrollment && loggedUser?.hasCompetitionRegistration) {
         navigate('/portal-select');
       } else if (!loggedUser?.hasCourseEnrollment && loggedUser?.hasCompetitionRegistration) {
         navigate('/competition');
-      } else {
+      } else if (loggedUser?.hasCourseEnrollment) {
         navigate('/student');
+      } else {
+        navigate('/competitions');
       }
     }
   };

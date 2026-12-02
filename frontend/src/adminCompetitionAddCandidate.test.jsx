@@ -167,7 +167,7 @@ describe('AdminCompetitionRegistrationsPage - Add Candidates', () => {
     fireEvent.change(screen.getByPlaceholderText(/^city$/i), { target: { value: 'Pune' } });
 
     await waitFor(() => {
-      expect(screen.getByText(/Existing student account found \(Rahul Verma\)/i)).toBeTruthy();
+      expect(screen.getByText(/Existing academy student account found \(Rahul Verma\)/i)).toBeTruthy();
     });
     expect(screen.queryByPlaceholderText(/minimum 8 characters/i)).toBeNull();
 
@@ -182,5 +182,32 @@ describe('AdminCompetitionRegistrationsPage - Add Candidates', () => {
     // Cancel closes without calling createAdminCompetitionRegistration
     fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
     expect(regApi.createAdminCompetitionRegistration).not.toHaveBeenCalled();
+  });
+
+  it('allows setting and emailing a temporary password for an orphaned competition-only account', async () => {
+    regApi.precheckCandidateEmailAdmin.mockResolvedValue({
+      success: true,
+      data: {
+        existingAccountName: 'abhishek',
+        existingAccountType: 'COMPETITION_ORPHAN',
+        accountCategory: 'ORPHANED_COMPETITION_ONLY',
+        reuseExistingCredentials: false
+      }
+    });
+
+    render(<AdminCompetitionRegistrationsPage />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /add candidates/i }));
+
+    fireEvent.change(screen.getByPlaceholderText(/enter participant full name/i), { target: { value: 'abhishek' } });
+    fireEvent.change(screen.getByPlaceholderText(/name@gmail\.com/i), { target: { value: 'abhisheksj94179@gmail.com' } });
+    fireEvent.change(screen.getByPlaceholderText(/10-digit mobile number/i), { target: { value: '9876543299' } });
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. 14/i), { target: { value: '18' } });
+    fireEvent.change(screen.getByPlaceholderText(/school \/ institution/i), { target: { value: 'Test College' } });
+    fireEvent.change(screen.getByPlaceholderText(/^city$/i), { target: { value: 'Delhi' } });
+
+    expect(await screen.findByText(/Previous competition-only account found \(abhishek\)/i)).toBeTruthy();
+    const pwdInput = await screen.findByPlaceholderText(/minimum 8 characters/i);
+    expect(pwdInput.value.length).toBeGreaterThanOrEqual(8);
   });
 });

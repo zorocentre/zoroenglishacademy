@@ -40,6 +40,10 @@ export default function PortalSelectPage() {
             navigate('/competition', { replace: true });
             return;
           }
+          if (!learning && !competition) {
+            navigate('/competitions', { replace: true });
+            return;
+          }
         }
       } catch (err) {
         console.error('Failed to load portals:', err);

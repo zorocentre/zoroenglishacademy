@@ -102,6 +102,15 @@ public class CompetitionService {
     @Autowired(required = false)
     private CompetitionSetDistributionService setDistributionService;
 
+    @Autowired(required = false)
+    private EnrollmentRepository enrollmentRepository;
+
+    @Autowired(required = false)
+    private StudentCourseBatchRepository studentCourseBatchRepository;
+
+    @Autowired(required = false)
+    private RefreshTokenService refreshTokenService;
+
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -212,6 +221,92 @@ public class CompetitionService {
 
     public void setAdminPasswordCryptoService(com.zoroacademy.security.AdminPasswordCryptoService adminPasswordCryptoService) {
         this.adminPasswordCryptoService = adminPasswordCryptoService;
+    }
+
+    public void setEnrollmentRepository(EnrollmentRepository enrollmentRepository) {
+        this.enrollmentRepository = enrollmentRepository;
+    }
+
+    public void setStudentCourseBatchRepository(StudentCourseBatchRepository studentCourseBatchRepository) {
+        this.studentCourseBatchRepository = studentCourseBatchRepository;
+    }
+
+    public void setRefreshTokenService(RefreshTokenService refreshTokenService) {
+        this.refreshTokenService = refreshTokenService;
+    }
+
+    private boolean isGenuineAcademyStudent(User user) {
+        if (user == null) return false;
+        String role = user.getRole() != null ? user.getRole().toUpperCase() : "STUDENT";
+        if ("ADMIN".equals(role) || "SUPER_ADMIN".equals(role) || "TRAINER".equals(role)) {
+            return true;
+        }
+        boolean hasActiveEnrollment = enrollmentRepository != null && enrollmentRepository.findByStudentId(user.getId()).stream()
+                .anyMatch(e -> !"Cancelled".equalsIgnoreCase(e.getStatus()) && !"Dropped".equalsIgnoreCase(e.getStatus()));
+        boolean hasBatch = studentCourseBatchRepository != null && !studentCourseBatchRepository.findByStudentId(user.getId()).isEmpty();
+        boolean hasCourseField = user.getCourse() != null && !user.getCourse().isBlank();
+        boolean isNotCompetitionOrigin = !"COMPETITION".equalsIgnoreCase(user.getOrigin());
+        return hasActiveEnrollment || hasBatch || (isNotCompetitionOrigin && (hasCourseField || user.getOrigin() == null || "LEARNING".equalsIgnoreCase(user.getOrigin())));
+    }
+
+    private boolean hasOtherActiveCompetitionRegistration(User user, String excludedCompetitionId, String excludedRegId) {
+        if (user == null || registrationRepository == null) return false;
+        List<CompetitionRegistration> regs = new ArrayList<>();
+        if (user.getId() != null) {
+            regs.addAll(registrationRepository.findByStudentId(user.getId()));
+        }
+        if (user.getEmail() != null && !user.getEmail().isBlank()) {
+            for (CompetitionRegistration r : registrationRepository.findByStudentEmailIgnoreCase(user.getEmail().trim())) {
+                if (regs.stream().noneMatch(existing -> existing.getId().equals(r.getId()))) {
+                    regs.add(r);
+                }
+            }
+        }
+        return regs.stream().anyMatch(r -> {
+            if (excludedRegId != null && excludedRegId.equals(r.getId())) return false;
+            String compId = r.getCompetition() != null ? r.getCompetition().getId() : null;
+            if (excludedCompetitionId != null && excludedCompetitionId.equals(compId)) return false;
+            return isPaid(r.getPaymentStatus());
+        });
+    }
+
+    private void revokeOrphanedCompetitionOnlyUsers(Collection<String> studentIds, Collection<String> studentEmails, String deletedCompId, String deletedRegId) {
+        if (userRepository == null) return;
+        Map<String, User> affectedUsers = new LinkedHashMap<>();
+        if (studentIds != null) {
+            for (String uid : studentIds) {
+                if (uid != null && !uid.isBlank()) {
+                    userRepository.findById(uid).ifPresent(u -> affectedUsers.put(u.getId(), u));
+                }
+            }
+        }
+        if (studentEmails != null) {
+            for (String email : studentEmails) {
+                if (email != null && !email.isBlank()) {
+                    userRepository.findByEmailIgnoreCase(email.trim()).ifPresent(u -> affectedUsers.put(u.getId(), u));
+                }
+            }
+        }
+
+        for (User user : affectedUsers.values()) {
+            String role = user.getRole() != null ? user.getRole().toUpperCase() : "STUDENT";
+            if (!"STUDENT".equals(role)) continue;
+            if (!"COMPETITION".equalsIgnoreCase(user.getOrigin())) continue;
+            if (isGenuineAcademyStudent(user)) continue;
+            if (hasOtherActiveCompetitionRegistration(user, deletedCompId, deletedRegId)) continue;
+
+            if (!"Inactive".equalsIgnoreCase(user.getStatus())) {
+                user.setStatus("Inactive");
+                userRepository.save(user);
+            }
+            if (refreshTokenService != null) {
+                try {
+                    refreshTokenService.revokeAllForUser(user.getId());
+                } catch (Exception e) {
+                    log.warn("Failed to revoke refresh tokens for competition-only user {}: {}", user.getId(), e.getMessage());
+                }
+            }
+        }
     }
 
     @Transactional(readOnly = true)
@@ -527,6 +622,8 @@ public class CompetitionService {
         Map<String, Object> result = new HashMap<>();
         result.put("existingAccountName", null);
         result.put("existingAccountType", null);
+        result.put("accountCategory", "NEW");
+        result.put("reuseExistingCredentials", false);
 
         if (email == null || email.isBlank() || userRepository == null) {
             return result;
@@ -537,9 +634,26 @@ public class CompetitionService {
         if (userOpt.isPresent()) {
             User user = userOpt.get();
             String role = user.getRole() != null ? user.getRole().toUpperCase() : "STUDENT";
-            String accountType = "TRAINER".equals(role) ? "TRAINER" : "STUDENT";
-            result.put("existingAccountName", user.getName() != null && !user.getName().isBlank() ? user.getName() : user.getEmail());
-            result.put("existingAccountType", accountType);
+            String displayName = user.getName() != null && !user.getName().isBlank() ? user.getName() : user.getEmail();
+            result.put("existingAccountName", displayName);
+
+            if ("TRAINER".equals(role) || "ADMIN".equals(role) || "SUPER_ADMIN".equals(role)) {
+                result.put("existingAccountType", "TRAINER".equals(role) ? "TRAINER" : role);
+                result.put("accountCategory", "TRAINER".equals(role) ? "TRAINER" : role);
+                result.put("reuseExistingCredentials", true);
+            } else if (isGenuineAcademyStudent(user)) {
+                result.put("existingAccountType", "STUDENT");
+                result.put("accountCategory", "ACADEMY_STUDENT");
+                result.put("reuseExistingCredentials", true);
+            } else if (hasOtherActiveCompetitionRegistration(user, compId, null)) {
+                result.put("existingAccountType", "STUDENT");
+                result.put("accountCategory", "ACTIVE_COMPETITION_CANDIDATE");
+                result.put("reuseExistingCredentials", true);
+            } else {
+                result.put("existingAccountType", "COMPETITION_ORPHAN");
+                result.put("accountCategory", "ORPHANED_COMPETITION_ONLY");
+                result.put("reuseExistingCredentials", false);
+            }
         }
         return result;
     }
@@ -697,11 +811,50 @@ public class CompetitionService {
             Optional<User> existingUserOpt = userRepository.findByEmailIgnoreCase(cleanEmail);
             if (existingUserOpt.isPresent()) {
                 User existingUser = existingUserOpt.get();
-                reg.setStudentId(existingUser.getId());
-                if (existingUser.getAdminVisiblePassword() != null) {
-                    reg.setEncryptedPassword(existingUser.getAdminVisiblePassword());
+                boolean isAcademyOrActiveComp = isGenuineAcademyStudent(existingUser)
+                        || hasOtherActiveCompetitionRegistration(existingUser, comp.getId(), null);
+
+                if (isAcademyOrActiveComp) {
+                    // Case A (genuine academy student) or Case C (active in another competition):
+                    // Reuse existing account without resetting or modifying its password.
+                    if (!"Active".equalsIgnoreCase(existingUser.getStatus())) {
+                        existingUser.setStatus("Active");
+                        userRepository.save(existingUser);
+                    }
+                    reg.setStudentId(existingUser.getId());
+                    if (existingUser.getAdminVisiblePassword() != null) {
+                        reg.setEncryptedPassword(existingUser.getAdminVisiblePassword());
+                    }
+                } else {
+                    // Case B (old competition-only account with no academy enrolment and no other active competition):
+                    // Reactivate and issue a new/temporary password so the candidate receives usable login credentials.
+                    String providedPassword = payload.get("password") != null ? payload.get("password").toString().trim() : "";
+                    String plainPassword;
+                    if (!providedPassword.isBlank()) {
+                        if (providedPassword.length() < 8) {
+                            throw new BadRequestException("Password must be at least 8 characters long");
+                        }
+                        plainPassword = providedPassword;
+                    } else {
+                        plainPassword = RazorpayPaymentService.generateSecureRandomPassword();
+                    }
+
+                    String encryptedPassword = (adminPasswordCryptoService != null)
+                            ? adminPasswordCryptoService.encrypt(plainPassword)
+                            : plainPassword;
+
+                    existingUser.setName(studentName);
+                    existingUser.setPhone(sanitizedPhone);
+                    existingUser.setPassword(passwordEncoder != null ? passwordEncoder.encode(plainPassword) : plainPassword);
+                    existingUser.setAdminVisiblePassword(encryptedPassword);
+                    existingUser.setMustChangePassword(true);
+                    existingUser.setStatus("Active");
+                    userRepository.save(existingUser);
+
+                    reg.setStudentId(existingUser.getId());
+                    reg.setEncryptedPassword(encryptedPassword);
+                    emailPlainPassword = plainPassword;
                 }
-                // Existing account: do NOT create a new account or reset/modify their password.
             } else {
                 String providedPassword = payload.get("password") != null ? payload.get("password").toString().trim() : "";
                 String plainPassword;
@@ -876,11 +1029,34 @@ public class CompetitionService {
     @Transactional
     public void deleteCompetition(String id) {
         Competition comp = competitionRepository.findById(id).orElse(null);
+        List<CompetitionRegistration> compRegs = registrationRepository != null
+                ? new ArrayList<>(registrationRepository.findByCompetitionId(id))
+                : Collections.emptyList();
+
+        Set<String> affectedUserIds = new LinkedHashSet<>();
+        Set<String> affectedEmails = new LinkedHashSet<>();
+        for (CompetitionRegistration r : compRegs) {
+            if (r.getStudentId() != null && !r.getStudentId().isBlank()) {
+                affectedUserIds.add(r.getStudentId());
+            }
+            if (r.getStudentEmail() != null && !r.getStudentEmail().isBlank()) {
+                affectedEmails.add(r.getStudentEmail().trim().toLowerCase());
+            }
+        }
+
         if (comp != null) {
             deleteAttachedFileIfPresent(comp.getRulesPdfUrl());
             deleteAttachedFileIfPresent(comp.getBannerUrl());
         }
+
+        if (!compRegs.isEmpty()) {
+            registrationRepository.deleteAll(compRegs);
+            registrationRepository.flush();
+        }
         competitionRepository.deleteById(id);
+        competitionRepository.flush();
+
+        revokeOrphanedCompetitionOnlyUsers(affectedUserIds, affectedEmails, id, null);
         logCompetitionActivity(id, comp != null ? comp.getTitle() : id, "DELETE_COMPETITION", null, null, "ADMIN", "Deleted competition: " + (comp != null ? comp.getTitle() : id));
     }
 
@@ -989,7 +1165,22 @@ public class CompetitionService {
 
     @Transactional
     public void deleteRegistration(String regId) {
+        CompetitionRegistration reg = registrationRepository.findById(regId).orElse(null);
+        String studentId = reg != null ? reg.getStudentId() : null;
+        String studentEmail = reg != null ? reg.getStudentEmail() : null;
+        String compId = (reg != null && reg.getCompetition() != null) ? reg.getCompetition().getId() : null;
+
         registrationRepository.deleteById(regId);
+        registrationRepository.flush();
+
+        if (studentId != null || studentEmail != null) {
+            revokeOrphanedCompetitionOnlyUsers(
+                    studentId != null ? List.of(studentId) : Collections.emptyList(),
+                    studentEmail != null ? List.of(studentEmail) : Collections.emptyList(),
+                    compId,
+                    regId
+            );
+        }
     }
 
     @Transactional(readOnly = true)

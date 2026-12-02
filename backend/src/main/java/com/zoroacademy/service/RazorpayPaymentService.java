@@ -173,6 +173,10 @@ public class RazorpayPaymentService {
         Optional<User> existingUserOpt = userRepository.findByEmailIgnoreCase(cleanEmail);
         if (existingUserOpt.isPresent()) {
             User existingUser = existingUserOpt.get();
+            if ("COMPETITION".equalsIgnoreCase(existingUser.getOrigin()) && !"Active".equalsIgnoreCase(existingUser.getStatus())) {
+                existingUser.setStatus("Active");
+                userRepository.save(existingUser);
+            }
             reg.setStudentId(existingUser.getId());
             registrationRepository.save(reg);
         } else {

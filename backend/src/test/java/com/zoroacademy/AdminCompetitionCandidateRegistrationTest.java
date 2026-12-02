@@ -2,15 +2,18 @@ package com.zoroacademy;
 
 import com.zoroacademy.entity.Competition;
 import com.zoroacademy.entity.CompetitionRegistration;
+import com.zoroacademy.entity.Enrollment;
 import com.zoroacademy.entity.User;
 import com.zoroacademy.exception.BadRequestException;
 import com.zoroacademy.exception.ConflictException;
 import com.zoroacademy.repository.*;
 import com.zoroacademy.security.AdminPasswordCryptoService;
+import com.zoroacademy.service.AdminDashboardService;
 import com.zoroacademy.service.CompetitionService;
 import com.zoroacademy.service.CompetitionSetDistributionService;
 import com.zoroacademy.service.EmailService;
 import com.zoroacademy.service.FileStorageService;
+import com.zoroacademy.service.RefreshTokenService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -40,6 +43,9 @@ class AdminCompetitionCandidateRegistrationTest {
     @Mock private EmailService emailService;
     @Mock private PasswordEncoder passwordEncoder;
     @Mock private AdminPasswordCryptoService adminPasswordCryptoService;
+    @Mock private EnrollmentRepository enrollmentRepository;
+    @Mock private StudentCourseBatchRepository studentCourseBatchRepository;
+    @Mock private RefreshTokenService refreshTokenService;
 
     private CompetitionService competitionService;
     private User adminUser;
@@ -57,6 +63,9 @@ class AdminCompetitionCandidateRegistrationTest {
         competitionService.setEmailService(emailService);
         competitionService.setPasswordEncoder(passwordEncoder);
         competitionService.setAdminPasswordCryptoService(adminPasswordCryptoService);
+        competitionService.setEnrollmentRepository(enrollmentRepository);
+        competitionService.setStudentCourseBatchRepository(studentCourseBatchRepository);
+        competitionService.setRefreshTokenService(refreshTokenService);
 
         adminUser = new User();
         adminUser.setId("admin_1");
@@ -241,5 +250,178 @@ class AdminCompetitionCandidateRegistrationTest {
         CompetitionRegistration saved = competitionService.registerCandidateByAdmin(payload, adminUser);
         assertNotNull(saved);
         verify(registrationRepository, times(1)).save(any(CompetitionRegistration.class));
+    }
+
+    @Test
+    void deleteCompetition_revokesOrphanedCompetitionOnlyUserAndPreservesAcademyAndMultiCompUsers() {
+        Competition comp1 = buildCompetition("comp_1", "Comp 1", LocalDate.now(), LocalDate.now().plusDays(5), new BigDecimal("500"));
+        Competition comp2 = buildCompetition("comp_2", "Comp 2", LocalDate.now(), LocalDate.now().plusDays(5), new BigDecimal("500"));
+
+        User compOnlyUser = new User();
+        compOnlyUser.setId("usr_comp_only");
+        compOnlyUser.setEmail("abhisheksj94179@gmail.com");
+        compOnlyUser.setRole("STUDENT");
+        compOnlyUser.setOrigin("COMPETITION");
+        compOnlyUser.setStatus("Active");
+
+        User academyUser = new User();
+        academyUser.setId("usr_academy");
+        academyUser.setEmail("academy@gmail.com");
+        academyUser.setRole("STUDENT");
+        academyUser.setOrigin("LEARNING");
+        academyUser.setStatus("Active");
+
+        User multiCompUser = new User();
+        multiCompUser.setId("usr_multi");
+        multiCompUser.setEmail("multi@gmail.com");
+        multiCompUser.setRole("STUDENT");
+        multiCompUser.setOrigin("COMPETITION");
+        multiCompUser.setStatus("Active");
+
+        CompetitionRegistration r1 = new CompetitionRegistration();
+        r1.setId("reg_1");
+        r1.setCompetition(comp1);
+        r1.setStudentId("usr_comp_only");
+        r1.setStudentEmail("abhisheksj94179@gmail.com");
+        r1.setPaymentStatus("PAID");
+
+        CompetitionRegistration r2 = new CompetitionRegistration();
+        r2.setId("reg_2");
+        r2.setCompetition(comp1);
+        r2.setStudentId("usr_academy");
+        r2.setStudentEmail("academy@gmail.com");
+        r2.setPaymentStatus("PAID");
+
+        CompetitionRegistration r3 = new CompetitionRegistration();
+        r3.setId("reg_3");
+        r3.setCompetition(comp1);
+        r3.setStudentId("usr_multi");
+        r3.setStudentEmail("multi@gmail.com");
+        r3.setPaymentStatus("PAID");
+
+        CompetitionRegistration r3Other = new CompetitionRegistration();
+        r3Other.setId("reg_3_other");
+        r3Other.setCompetition(comp2);
+        r3Other.setStudentId("usr_multi");
+        r3Other.setStudentEmail("multi@gmail.com");
+        r3Other.setPaymentStatus("PAID");
+
+        when(competitionRepository.findById("comp_1")).thenReturn(Optional.of(comp1));
+        when(registrationRepository.findByCompetitionId("comp_1")).thenReturn(List.of(r1, r2, r3));
+        when(userRepository.findById("usr_comp_only")).thenReturn(Optional.of(compOnlyUser));
+        when(userRepository.findById("usr_academy")).thenReturn(Optional.of(academyUser));
+        when(userRepository.findById("usr_multi")).thenReturn(Optional.of(multiCompUser));
+        when(userRepository.findByEmailIgnoreCase("abhisheksj94179@gmail.com")).thenReturn(Optional.of(compOnlyUser));
+        when(userRepository.findByEmailIgnoreCase("academy@gmail.com")).thenReturn(Optional.of(academyUser));
+        when(userRepository.findByEmailIgnoreCase("multi@gmail.com")).thenReturn(Optional.of(multiCompUser));
+
+        when(registrationRepository.findByStudentId("usr_comp_only")).thenReturn(Collections.emptyList());
+        when(registrationRepository.findByStudentEmailIgnoreCase("abhisheksj94179@gmail.com")).thenReturn(Collections.emptyList());
+        when(registrationRepository.findByStudentId("usr_multi")).thenReturn(List.of(r3Other));
+        when(registrationRepository.findByStudentEmailIgnoreCase("multi@gmail.com")).thenReturn(List.of(r3Other));
+
+        competitionService.deleteCompetition("comp_1");
+
+        verify(registrationRepository).deleteAll(argThat(list -> {
+            int count = 0;
+            for (CompetitionRegistration ignored : list) count++;
+            return count == 3;
+        }));
+        verify(competitionRepository).deleteById("comp_1");
+        assertEquals("Inactive", compOnlyUser.getStatus());
+        verify(refreshTokenService).revokeAllForUser("usr_comp_only");
+        assertEquals("Active", academyUser.getStatus());
+        assertEquals("Active", multiCompUser.getStatus());
+        verify(refreshTokenService, never()).revokeAllForUser("usr_academy");
+        verify(refreshTokenService, never()).revokeAllForUser("usr_multi");
+    }
+
+    @Test
+    void precheckAndRegister_orphanedCompetitionOnlyAccount_issuesTempPasswordAndEmailsIt() {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Competition comp = buildCompetition("comp_2", "Olympiad 2026", today.minusDays(1), today.plusDays(2), new BigDecimal("1000"));
+
+        User orphanUser = new User();
+        orphanUser.setId("usr_orphan");
+        orphanUser.setName("abhishek");
+        orphanUser.setEmail("abhisheksj94179@gmail.com");
+        orphanUser.setRole("STUDENT");
+        orphanUser.setOrigin("COMPETITION");
+        orphanUser.setStatus("Inactive");
+        orphanUser.setPassword("old-hash");
+
+        when(userRepository.findByEmailIgnoreCase("abhisheksj94179@gmail.com")).thenReturn(Optional.of(orphanUser));
+        when(enrollmentRepository.findByStudentId("usr_orphan")).thenReturn(Collections.emptyList());
+        when(studentCourseBatchRepository.findByStudentId("usr_orphan")).thenReturn(Collections.emptyList());
+        when(registrationRepository.findByStudentId("usr_orphan")).thenReturn(Collections.emptyList());
+        when(registrationRepository.findByStudentEmailIgnoreCase("abhisheksj94179@gmail.com")).thenReturn(Collections.emptyList());
+
+        Map<String, Object> precheck = competitionService.precheckRegistrationEmail(null, "abhisheksj94179@gmail.com");
+        assertEquals("ORPHANED_COMPETITION_ONLY", precheck.get("accountCategory"));
+        assertEquals(false, precheck.get("reuseExistingCredentials"));
+
+        when(competitionRepository.findById("comp_2")).thenReturn(Optional.of(comp));
+        when(registrationRepository.findByCompetitionIdAndStudentPhone("comp_2", "9876543299")).thenReturn(Optional.empty());
+        when(registrationRepository.findByCompetitionIdAndStudentEmailIgnoreCase("comp_2", "abhisheksj94179@gmail.com")).thenReturn(Optional.empty());
+        when(passwordEncoder.encode("TempPass!2026")).thenReturn("$2a$10$tempHash");
+        when(adminPasswordCryptoService.encrypt("TempPass!2026")).thenReturn("enc:TempPass!2026");
+        when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(registrationRepository.save(any(CompetitionRegistration.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("competitionId", "comp_2");
+        payload.put("studentName", "abhishek");
+        payload.put("studentEmail", "abhisheksj94179@gmail.com");
+        payload.put("studentPhone", "9876543299");
+        payload.put("age", 18);
+        payload.put("school", "Test College");
+        payload.put("city", "Delhi");
+        payload.put("discountedFee", 500);
+        payload.put("password", "TempPass!2026");
+
+        CompetitionRegistration saved = competitionService.registerCandidateByAdmin(payload, adminUser);
+
+        assertEquals("usr_orphan", saved.getStudentId());
+        assertEquals("Active", orphanUser.getStatus());
+        assertTrue(orphanUser.getMustChangePassword());
+        assertEquals("$2a$10$tempHash", orphanUser.getPassword());
+        verify(emailService).sendCompetitionRegistrationSuccess(
+                eq("abhisheksj94179@gmail.com"),
+                eq("abhishek"),
+                eq("TempPass!2026"),
+                eq("Olympiad 2026"),
+                eq("N/A"),
+                eq("₹500"),
+                anyString()
+        );
+    }
+
+    @Test
+    void adminDashboardService_totalStudentsUsesGenuineAcademyStudentsOnly() {
+        CourseRepository courseRepo = mock(CourseRepository.class);
+        BatchRepository batchRepo = mock(BatchRepository.class);
+        StudentFeeRepository feeRepo = mock(StudentFeeRepository.class);
+        FeePaymentRepository paymentRepo = mock(FeePaymentRepository.class);
+        ExpenseRepository expenseRepo = mock(ExpenseRepository.class);
+        SalaryRecordRepository salaryRepo = mock(SalaryRecordRepository.class);
+        AttendanceRecordRepository attRepo = mock(AttendanceRecordRepository.class);
+        ActivityLogRepository actRepo = mock(ActivityLogRepository.class);
+
+        when(userRepository.countLearningStudents()).thenReturn(7L);
+        when(feeRepo.sumTotalPaidAmount()).thenReturn(BigDecimal.ZERO);
+        when(feeRepo.sumTotalDueAmount()).thenReturn(BigDecimal.ZERO);
+        when(registrationRepository.sumPaidCompetitionFees()).thenReturn(BigDecimal.ZERO);
+        when(expenseRepo.sumTotalAmount()).thenReturn(BigDecimal.ZERO);
+        when(salaryRepo.sumPaidSalaries()).thenReturn(BigDecimal.ZERO);
+
+        AdminDashboardService dashboardService = new AdminDashboardService(
+                userRepository, courseRepo, batchRepo, feeRepo, paymentRepo,
+                expenseRepo, salaryRepo, registrationRepository, attRepo, actRepo
+        );
+
+        Map<String, Object> data = dashboardService.getDashboardData();
+        assertEquals(7L, data.get("studentCount"));
+        assertEquals(7L, data.get("totalStudents"));
+        verify(userRepository, never()).countByRoleIgnoreCase("STUDENT");
     }
 }

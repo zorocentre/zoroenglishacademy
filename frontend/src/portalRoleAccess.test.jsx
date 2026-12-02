@@ -28,7 +28,7 @@ describe('A1 & A2: Role-based Portal Selection & Route Guards', () => {
         } else if (!user?.hasCourseEnrollment && user?.hasCompetitionRegistration) {
           data = { learning: false, competition: true, competitions: [{ id: 'comp_1', title: 'Abacus Comp' }], defaultPortal: 'competition' };
         } else {
-          data = { learning: true, competition: false, competitions: [], defaultPortal: 'learning' };
+          data = { learning: false, competition: false, competitions: [], defaultPortal: null };
         }
       } else if (url.includes('/website-settings') || url.includes('/settings')) {
         data = { heroHeadline: 'Zoro Academy', landingPage: {}, aboutPage: {}, generalInfo: {} };
@@ -146,6 +146,29 @@ describe('A1 & A2: Role-based Portal Selection & Route Guards', () => {
     await waitFor(() => {
       expect(screen.getAllByText(/Learning Portal/i).length).toBeGreaterThan(0);
       expect(screen.getAllByText(/Competition Portal/i).length).toBeGreaterThan(0);
+    });
+  });
+
+  it('User with neither course enrollment nor active competition registration is blocked from /student and /competition', async () => {
+    const orphanedUser = {
+      id: 'std_orphaned',
+      name: 'Orphaned Candidate',
+      role: 'STUDENT',
+      origin: 'COMPETITION',
+      email: 'orphan@zoro.com',
+      hasCourseEnrollment: false,
+      hasCompetitionRegistration: false
+    };
+    sessionStorage.setItem('zoro_user', JSON.stringify(orphanedUser));
+    sessionStorage.setItem('zoro_token', 'mock_token');
+    window.history.pushState({}, '', '/student');
+
+    await act(async () => {
+      render(<App />);
+    });
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/');
     });
   });
 });

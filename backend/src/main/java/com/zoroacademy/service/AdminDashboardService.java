@@ -51,7 +51,7 @@ public class AdminDashboardService {
 
         // 1. User & Course counts via COUNT(*)
         long studentCount = userRepository.countLearningStudents();
-        long totalStudents = userRepository.countByRoleIgnoreCase("STUDENT");
+        long totalStudents = studentCount;
         long trainerCount = userRepository.countByRole("TRAINER");
         long courseCount = courseRepository.count();
         long batchCount = batchRepository.count();

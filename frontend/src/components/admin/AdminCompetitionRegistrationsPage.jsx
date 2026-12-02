@@ -352,7 +352,9 @@ export default function AdminCompetitionRegistrationsPage() {
 
   const firstSixValid = areFirstSixFieldsValid(addForm);
   const selectedOpenCompetition = openCompetitions.find(c => c.id === addForm.competitionId) || null;
-  const isExistingAccount = Boolean(emailPrecheck.existingAccountType);
+  const isExistingAccount = emailPrecheck.reuseExistingCredentials !== undefined
+    ? Boolean(emailPrecheck.reuseExistingCredentials)
+    : Boolean(emailPrecheck.existingAccountType);
 
   const handleOpenAddModal = async () => {
     setAddForm({
@@ -421,9 +423,13 @@ export default function AdminCompetitionRegistrationsPage() {
             checkedEmail: cleanEmail,
             loading: false,
             existingAccountName: info.existingAccountName || null,
-            existingAccountType: info.existingAccountType || null
+            existingAccountType: info.existingAccountType || null,
+            accountCategory: info.accountCategory || (info.existingAccountType ? 'ACADEMY_STUDENT' : 'NEW'),
+            reuseExistingCredentials: info.reuseExistingCredentials !== undefined
+              ? Boolean(info.reuseExistingCredentials)
+              : Boolean(info.existingAccountType)
           });
-          if (!info.existingAccountType && !addForm.password) {
+          if (!(info.reuseExistingCredentials ?? Boolean(info.existingAccountType)) && !addForm.password) {
             setAddForm(prev => ({ ...prev, password: prev.password || generateStrongPassword() }));
           }
         }
@@ -1571,10 +1577,17 @@ export default function AdminCompetitionRegistrationsPage() {
                     <div className="text-[11px] text-slate-500 font-semibold">Checking existing student account...</div>
                   ) : isExistingAccount ? (
                     <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 font-semibold">
-                      Existing {emailPrecheck.existingAccountType?.toLowerCase()} account found ({emailPrecheck.existingAccountName}). This candidate will reuse their existing account and password without any password reset.
+                      {emailPrecheck.accountCategory === 'ACTIVE_COMPETITION_CANDIDATE'
+                        ? `Active competition candidate account found (${emailPrecheck.existingAccountName}). This candidate will reuse their existing account and credentials without resetting their password.`
+                        : `Existing academy ${emailPrecheck.existingAccountType?.toLowerCase()} account found (${emailPrecheck.existingAccountName}). This candidate will reuse their existing account and password without any password reset.`}
                     </div>
                   ) : (
                     <div className="space-y-1.5">
+                      {emailPrecheck.accountCategory === 'ORPHANED_COMPETITION_ONLY' && (
+                        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5 font-semibold">
+                          Previous competition-only account found ({emailPrecheck.existingAccountName}) with no active academy enrolment or active competition. A new temporary password will be applied and sent by email.
+                        </div>
+                      )}
                       <div className="flex items-center justify-between">
                         <label className="block text-[11px] font-bold text-slate-700">
                           Generated Candidate Password (Editable) *
