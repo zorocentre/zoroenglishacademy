@@ -97,6 +97,8 @@ services:
       # Application Operational Configurations
       - SCHEDULE_RESOURCES_UNLOCK_MINUTES=${SCHEDULE_RESOURCES_UNLOCK_MINUTES:-30}
       - ATTENDANCE_CORRECTION_WINDOW_MINUTES=${ATTENDANCE_CORRECTION_WINDOW_MINUTES:-60}
+      - STORAGE_CLEANUP_ORPHAN_RETENTION_HOURS=8760
+      - STORAGE_CLEANUP_ENABLED=false
     # Port 8080 is bound strictly to host loopback interface (127.0.0.1)
     # This prevents direct public internet access, routing requests exclusively through VPS Nginx
     ports:
