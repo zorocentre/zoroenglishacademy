@@ -159,6 +159,47 @@ export const resetRegistrationPassword = async (regId, password) => {
   return apiResponse(null, false, res?.message || 'Failed to reset password');
 };
 
+export const getOpenCompetitionsForAdmin = async () => {
+  const res = await apiGet('/competitions/registrations/open-competitions');
+  if (res && res.success && Array.isArray(res.data)) {
+    const normalized = res.data.map(c => ({
+      ...c,
+      id: c.id,
+      title: c.title || c.name || 'Competition',
+      name: c.title || c.name || 'Competition',
+      registrationFee: parseFloat(c.registrationFee || 0),
+      regStartDate: c.regStartDate || '',
+      regEndDate: c.regEndDate || '',
+      regStartAt: c.regStartAt || null,
+      regEndAt: c.regEndAt || null
+    }));
+    return apiResponse(normalized);
+  }
+  return apiResponse([], false, res?.message || 'Failed to fetch open competitions');
+};
+
+export const precheckCandidateEmailAdmin = async (email) => {
+  if (!email) return apiResponse({ existingAccountName: null, existingAccountType: null });
+  const res = await apiGet(`/competitions/registrations/precheck?email=${encodeURIComponent(email.trim())}`);
+  if (res && res.success && res.data) {
+    return apiResponse(res.data);
+  }
+  return apiResponse({ existingAccountName: null, existingAccountType: null });
+};
+
+export const createAdminCompetitionRegistration = async (payload) => {
+  const res = await apiPost('/competitions/registrations/admin', payload);
+  if (res && res.success) {
+    await logActivity(
+      'Competition Registration',
+      'Admin Added Competition Candidate',
+      `${payload.studentName} (${payload.studentEmail}) registered for competition ${payload.competitionId} with fee ₹${payload.discountedFee}`
+    );
+    return apiResponse(res.data, true, res.message || 'Candidate registered successfully');
+  }
+  return apiResponse(null, false, res?.message || 'Failed to register candidate');
+};
+
 // COMPETITION ATTENDANCE API
 export const getCompetitionAttendance = async (_competitionId, _batchName) => {
   return apiResponse([]);

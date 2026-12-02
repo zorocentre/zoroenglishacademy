@@ -145,6 +145,28 @@ public class CompetitionController {
         return ApiResponse.ok(competitionService.resetRegistrationPassword(regId, newPassword), "Password reset successfully");
     }
 
+    @GetMapping("/registrations/open-competitions")
+    @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
+    public ApiResponse<List<Competition>> getOpenCompetitionsForAdmin() {
+        return ApiResponse.ok(competitionService.getOpenCompetitionsForAdmin());
+    }
+
+    @GetMapping("/registrations/precheck")
+    @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
+    public ApiResponse<Map<String, Object>> precheckRegistrationEmailAdmin(@RequestParam String email) {
+        return ApiResponse.ok(competitionService.precheckRegistrationEmail(null, email));
+    }
+
+    @PostMapping("/registrations/admin")
+    @PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
+    public ApiResponse<CompetitionRegistration> registerCandidateByAdmin(@RequestBody Map<String, Object> payload) {
+        User adminUser = getCurrentUser();
+        return ApiResponse.ok(
+                competitionService.registerCandidateByAdmin(payload, adminUser),
+                "Candidate registered for competition"
+        );
+    }
+
     // --- Sets & Trainers Management (Phase 5) ---
     @GetMapping("/{id}/sets")
     public ApiResponse<List<Map<String, Object>>> getSets(@PathVariable String id) {

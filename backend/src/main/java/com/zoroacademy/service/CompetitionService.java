@@ -99,6 +99,9 @@ public class CompetitionService {
     @Autowired(required = false)
     private ActivityLogService generalActivityLogService;
 
+    @Autowired(required = false)
+    private CompetitionSetDistributionService setDistributionService;
+
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -195,6 +198,22 @@ public class CompetitionService {
         this.assessmentSetOptionRepository = r;
     }
 
+    public void setSetDistributionService(CompetitionSetDistributionService setDistributionService) {
+        this.setDistributionService = setDistributionService;
+    }
+
+    public void setEmailService(EmailService emailService) {
+        this.emailService = emailService;
+    }
+
+    public void setPasswordEncoder(org.springframework.security.crypto.password.PasswordEncoder passwordEncoder) {
+        this.passwordEncoder = passwordEncoder;
+    }
+
+    public void setAdminPasswordCryptoService(com.zoroacademy.security.AdminPasswordCryptoService adminPasswordCryptoService) {
+        this.adminPasswordCryptoService = adminPasswordCryptoService;
+    }
+
     @Transactional(readOnly = true)
     public List<Competition> getAllCompetitions() {
         return competitionRepository.findAll();
@@ -203,6 +222,13 @@ public class CompetitionService {
     public static boolean isRegistrationOpen(Competition comp) {
         if (comp == null) return false;
         return "ACTIVE".equalsIgnoreCase(comp.getLifecycleState());
+    }
+
+    @Transactional(readOnly = true)
+    public List<Competition> getOpenCompetitionsForAdmin() {
+        return competitionRepository.findAll().stream()
+                .filter(CompetitionService::isRegistrationOpen)
+                .collect(Collectors.toList());
     }
 
     @Transactional(readOnly = true)
@@ -231,7 +257,7 @@ public class CompetitionService {
     }
 
     private boolean isPaid(String status) {
-        return status != null && ("PAID".equalsIgnoreCase(status) || "SUCCESS".equalsIgnoreCase(status));
+        return status != null && ("PAID".equalsIgnoreCase(status.trim()) || "SUCCESS".equalsIgnoreCase(status.trim()));
     }
 
     /**
@@ -563,6 +589,196 @@ public class CompetitionService {
                 emailService.sendCompetitionRegistrationConfirmation(saved);
             } catch (Exception ignored) {}
         }
+        return saved;
+    }
+
+    @Transactional
+    public CompetitionRegistration registerCandidateByAdmin(Map<String, Object> payload, User adminUser) {
+        if (payload == null) {
+            throw new BadRequestException("Registration payload is required");
+        }
+
+        String competitionId = payload.get("competitionId") != null ? payload.get("competitionId").toString().trim() : "";
+        if (competitionId.isBlank()) {
+            throw new BadRequestException("Competition selection is required");
+        }
+
+        String studentName = payload.get("studentName") != null ? payload.get("studentName").toString().trim() : "";
+        if (studentName.isBlank()) {
+            throw new BadRequestException("Participant name is required");
+        }
+
+        String rawEmail = payload.get("studentEmail") != null ? payload.get("studentEmail").toString().trim() : "";
+        String cleanEmail = rawEmail.toLowerCase();
+        if (cleanEmail.isBlank() || !cleanEmail.matches("^[a-zA-Z0-9._%+-]+@gmail\\.com$")) {
+            throw new BadRequestException("Please enter a valid Gmail address (e.g. name@gmail.com)");
+        }
+
+        String rawPhone = payload.get("studentPhone") != null ? payload.get("studentPhone").toString().trim() : "";
+        if (!com.zoroacademy.util.PhoneValidator.isValid(rawPhone)) {
+            throw new BadRequestException("Please enter a valid 10-digit mobile number starting with 6-9");
+        }
+        String sanitizedPhone = com.zoroacademy.util.PhoneValidator.sanitize(rawPhone);
+
+        Integer age = null;
+        if (payload.get("age") != null && !payload.get("age").toString().trim().isBlank()) {
+            try {
+                age = Integer.parseInt(payload.get("age").toString().trim());
+            } catch (NumberFormatException e) {
+                throw new BadRequestException("Please enter a valid age");
+            }
+        }
+        if (age == null || age < 5 || age > 100) {
+            throw new BadRequestException("Please enter a valid age between 5 and 100");
+        }
+
+        String school = payload.get("school") != null ? payload.get("school").toString().trim() : "";
+        if (school.isBlank()) {
+            throw new BadRequestException("School / Institution is required");
+        }
+
+        String city = payload.get("city") != null ? payload.get("city").toString().trim() : "";
+        if (city.isBlank()) {
+            throw new BadRequestException("City is required");
+        }
+
+        Object feeObj = payload.get("discountedFee") != null ? payload.get("discountedFee") : payload.get("amount");
+        if (feeObj == null || feeObj.toString().trim().isBlank()) {
+            throw new BadRequestException("Discounted competition fee is required");
+        }
+        BigDecimal discountedFee;
+        try {
+            discountedFee = new BigDecimal(feeObj.toString().trim()).setScale(2, RoundingMode.HALF_UP);
+        } catch (NumberFormatException e) {
+            throw new BadRequestException("Invalid competition fee amount");
+        }
+        if (discountedFee.compareTo(BigDecimal.ZERO) < 0) {
+            throw new BadRequestException("Competition fee cannot be negative");
+        }
+
+        Competition comp = getCompetitionById(competitionId);
+        if (!isRegistrationOpen(comp)) {
+            throw new ConflictException("Registration for this competition is not currently open.");
+        }
+
+        Optional<CompetitionRegistration> existingByPhone = registrationRepository.findByCompetitionIdAndStudentPhone(comp.getId(), sanitizedPhone);
+        if (existingByPhone.isPresent() && isPaid(existingByPhone.get().getPaymentStatus())) {
+            throw new ConflictException("Participant with phone " + sanitizedPhone + " is already registered and confirmed for this competition");
+        }
+
+        Optional<CompetitionRegistration> existingByEmail = registrationRepository.findByCompetitionIdAndStudentEmailIgnoreCase(comp.getId(), cleanEmail);
+        if (existingByEmail.isPresent() && isPaid(existingByEmail.get().getPaymentStatus())) {
+            throw new ConflictException("Participant with email " + cleanEmail + " is already registered and confirmed for this competition");
+        }
+
+        CompetitionRegistration reg = existingByEmail.orElseGet(() -> existingByPhone.orElseGet(() -> {
+            CompetitionRegistration newReg = new CompetitionRegistration();
+            newReg.setId("reg_" + UUID.randomUUID());
+            newReg.setCompetition(comp);
+            return newReg;
+        }));
+
+        reg.setCompetition(comp);
+        reg.setStudentName(studentName);
+        reg.setStudentEmail(cleanEmail);
+        reg.setStudentPhone(sanitizedPhone);
+        reg.setAge(age);
+        reg.setSchool(school);
+        reg.setCity(city);
+        reg.setAmount(discountedFee);
+        reg.setAmountPaise(discountedFee.multiply(BigDecimal.valueOf(100)).longValue());
+        reg.setCurrency("INR");
+        reg.setPaymentStatus("PAID");
+        reg.setPaidAt(LocalDateTime.now());
+        reg.setSignatureVerified(false);
+
+        String emailPlainPassword = null;
+        if (userRepository != null) {
+            Optional<User> existingUserOpt = userRepository.findByEmailIgnoreCase(cleanEmail);
+            if (existingUserOpt.isPresent()) {
+                User existingUser = existingUserOpt.get();
+                reg.setStudentId(existingUser.getId());
+                if (existingUser.getAdminVisiblePassword() != null) {
+                    reg.setEncryptedPassword(existingUser.getAdminVisiblePassword());
+                }
+                // Existing account: do NOT create a new account or reset/modify their password.
+            } else {
+                String providedPassword = payload.get("password") != null ? payload.get("password").toString().trim() : "";
+                String plainPassword;
+                if (!providedPassword.isBlank()) {
+                    if (providedPassword.length() < 8) {
+                        throw new BadRequestException("Password must be at least 8 characters long");
+                    }
+                    plainPassword = providedPassword;
+                } else {
+                    plainPassword = RazorpayPaymentService.generateSecureRandomPassword();
+                }
+
+                String encryptedPassword = (adminPasswordCryptoService != null)
+                        ? adminPasswordCryptoService.encrypt(plainPassword)
+                        : plainPassword;
+
+                User newUser = new User();
+                newUser.setId("usr_" + UUID.randomUUID());
+                newUser.setEmail(cleanEmail);
+                newUser.setName(studentName);
+                newUser.setPhone(sanitizedPhone);
+                newUser.setPassword(passwordEncoder != null ? passwordEncoder.encode(plainPassword) : plainPassword);
+                newUser.setAdminVisiblePassword(encryptedPassword);
+                newUser.setRole("STUDENT");
+                newUser.setOrigin("COMPETITION");
+                newUser.setStatus("Active");
+                newUser.setJoinedOn(LocalDate.now(ZoneId.of("Asia/Kolkata")).toString());
+                userRepository.save(newUser);
+
+                reg.setStudentId(newUser.getId());
+                reg.setEncryptedPassword(encryptedPassword);
+                emailPlainPassword = plainPassword;
+            }
+        }
+
+        CompetitionRegistration saved = registrationRepository.save(reg);
+
+        if (setDistributionService != null) {
+            try {
+                setDistributionService.assignStudentToSet(comp.getId(), saved.getId());
+            } catch (Exception e) {
+                log.error("Failed to assign student to set during admin registration: {}", e.getMessage());
+            }
+        }
+
+        String actorId = adminUser != null ? adminUser.getId() : saved.getStudentId();
+        String actorName = adminUser != null ? adminUser.getName() : "Admin";
+        String actorRole = adminUser != null && adminUser.getRole() != null ? adminUser.getRole() : "ADMIN";
+        logCompetitionActivity(
+                comp.getId(),
+                comp.getTitle(),
+                "ADMIN_REGISTER_CANDIDATE",
+                actorId,
+                actorName,
+                actorRole,
+                "Admin registered candidate " + studentName + " (" + cleanEmail + ") with fee ₹" + discountedFee.toPlainString()
+        );
+
+        if (emailService != null) {
+            try {
+                String compTitle = comp.getTitle() != null ? comp.getTitle() : "Annual Competition";
+                String feeStr = "₹" + discountedFee.stripTrailingZeros().toPlainString();
+                String dateStr = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+                emailService.sendCompetitionRegistrationSuccess(
+                        saved.getStudentEmail(),
+                        saved.getStudentName(),
+                        emailPlainPassword,
+                        compTitle,
+                        "N/A",
+                        feeStr,
+                        dateStr
+                );
+            } catch (Exception e) {
+                log.error("Failed to send competition confirmation / credentials email to {}: {}", saved.getStudentEmail(), e.getMessage());
+            }
+        }
+
         return saved;
     }
 
@@ -1180,12 +1396,14 @@ public class CompetitionService {
             newBunnyId = uploadResult.get("id") != null ? uploadResult.get("id").toString() : null;
         }
 
-        // Delete old video from Bunny Stream
+        // Track old replaced video as orphan (1-year retention)
         if (oldBunnyId != null && !oldBunnyId.isBlank() && !oldBunnyId.equals(newBunnyId)) {
             try {
-                bunnyStreamService.deleteVideo(oldBunnyId);
+                if (bunnyStreamService != null) {
+                    bunnyStreamService.recordOrphan(oldBunnyId, "COMPETITION_GUIDANCE", effectiveCaption, v.getId());
+                }
             } catch (Exception e) {
-                log.warn("Failed to delete old replaced video from Bunny Stream: {}", e.getMessage());
+                log.warn("Failed to track old replaced video as orphan: {}", e.getMessage());
             }
         }
 
@@ -1210,9 +1428,9 @@ public class CompetitionService {
             CompetitionGuidanceVideo v = videoOpt.get();
             if (bunnyStreamService != null && v.getBunnyVideoId() != null && !v.getBunnyVideoId().isBlank()) {
                 try {
-                    bunnyStreamService.deleteVideo(v.getBunnyVideoId());
+                    bunnyStreamService.recordOrphan(v.getBunnyVideoId(), "COMPETITION_GUIDANCE", v.getTitle(), v.getId());
                 } catch (Exception e) {
-                    log.warn("Failed to delete video from Bunny Stream: {}", e.getMessage());
+                    log.warn("Failed to track deleted guidance video as orphan: {}", e.getMessage());
                 }
             }
             guidanceVideoRepository.delete(v);

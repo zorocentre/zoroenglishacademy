@@ -34,6 +34,40 @@ public class FileStorageService {
     private final DocumentConversionService documentConversionService;
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(FileStorageService.class);
 
+    @Autowired(required = false)
+    private com.zoroacademy.repository.AssessmentQuestionRepository assessmentQuestionRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.AttemptAnswerRepository attemptAnswerRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.CompetitionStudyMaterialRepository studyMaterialRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.CompetitionSyllabusRepository syllabusRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.AssignmentSubmissionRepository submissionRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.CourseResourceRepository courseResourceRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.ExpenseRepository expenseRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.CompetitionRegistrationRepository registrationRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.CompetitionModuleRepository competitionModuleRepository;
+
+    @Autowired(required = false)
+    private com.zoroacademy.repository.SystemSettingRepository systemSettingRepository;
+
+    public void setSystemSettingRepository(com.zoroacademy.repository.SystemSettingRepository systemSettingRepository) {
+        this.systemSettingRepository = systemSettingRepository;
+    }
+
     @Value("${jwt.secret:defaultSecretForFileLinksOnlyNotForJwtAuthKey123}")
     private String linkSecret;
 
@@ -54,6 +88,12 @@ public class FileStorageService {
             "question-media", "audio", "audio-prompt", "competition", "syllabus", "guidance", "feedback"
     );
 
+    public enum ReferenceCheckResult {
+        REFERENCED,
+        NOT_REFERENCED,
+        UNKNOWN
+    }
+
     @Autowired
     public FileStorageService(
             StoredFileRepository storedFileRepository,
@@ -67,6 +107,63 @@ public class FileStorageService {
         this.bunnyTokenService = bunnyTokenService;
         this.eventPublisher = eventPublisher;
         this.documentConversionService = documentConversionService;
+    }
+
+    public FileStorageService(
+            StoredFileRepository storedFileRepository,
+            StorageProvider storageProvider,
+            BunnyTokenService bunnyTokenService,
+            ApplicationEventPublisher eventPublisher,
+            DocumentConversionService documentConversionService,
+            com.zoroacademy.repository.AssessmentQuestionRepository assessmentQuestionRepository,
+            com.zoroacademy.repository.AttemptAnswerRepository attemptAnswerRepository,
+            com.zoroacademy.repository.CompetitionStudyMaterialRepository studyMaterialRepository,
+            com.zoroacademy.repository.CompetitionSyllabusRepository syllabusRepository,
+            com.zoroacademy.repository.AssignmentSubmissionRepository submissionRepository,
+            com.zoroacademy.repository.CourseResourceRepository courseResourceRepository
+    ) {
+        this(storedFileRepository, storageProvider, bunnyTokenService, eventPublisher, documentConversionService);
+        this.assessmentQuestionRepository = assessmentQuestionRepository;
+        this.attemptAnswerRepository = attemptAnswerRepository;
+        this.studyMaterialRepository = studyMaterialRepository;
+        this.syllabusRepository = syllabusRepository;
+        this.submissionRepository = submissionRepository;
+        this.courseResourceRepository = courseResourceRepository;
+    }
+
+    public FileStorageService(
+            StoredFileRepository storedFileRepository,
+            StorageProvider storageProvider,
+            com.zoroacademy.repository.AssessmentQuestionRepository assessmentQuestionRepository,
+            com.zoroacademy.repository.CompetitionStudyMaterialRepository studyMaterialRepository,
+            com.zoroacademy.repository.CompetitionSyllabusRepository syllabusRepository,
+            com.zoroacademy.repository.AttemptAnswerRepository attemptAnswerRepository,
+            com.zoroacademy.repository.AssignmentSubmissionRepository submissionRepository,
+            com.zoroacademy.repository.CourseResourceRepository courseResourceRepository
+    ) {
+        this(storedFileRepository, storageProvider, null, null, null,
+                assessmentQuestionRepository, attemptAnswerRepository, studyMaterialRepository,
+                syllabusRepository, submissionRepository, courseResourceRepository);
+    }
+
+    public FileStorageService(
+            StoredFileRepository storedFileRepository,
+            StorageProvider storageProvider,
+            com.zoroacademy.repository.AssessmentQuestionRepository assessmentQuestionRepository,
+            com.zoroacademy.repository.CompetitionStudyMaterialRepository studyMaterialRepository,
+            com.zoroacademy.repository.CompetitionSyllabusRepository syllabusRepository,
+            com.zoroacademy.repository.AttemptAnswerRepository attemptAnswerRepository,
+            com.zoroacademy.repository.AssignmentSubmissionRepository submissionRepository,
+            com.zoroacademy.repository.CourseResourceRepository courseResourceRepository,
+            com.zoroacademy.repository.ExpenseRepository expenseRepository,
+            com.zoroacademy.repository.CompetitionRegistrationRepository registrationRepository,
+            com.zoroacademy.repository.CompetitionModuleRepository competitionModuleRepository
+    ) {
+        this(storedFileRepository, storageProvider, assessmentQuestionRepository, studyMaterialRepository,
+                syllabusRepository, attemptAnswerRepository, submissionRepository, courseResourceRepository);
+        this.expenseRepository = expenseRepository;
+        this.registrationRepository = registrationRepository;
+        this.competitionModuleRepository = competitionModuleRepository;
     }
 
     public StoredFile storeFile(MultipartFile file, String category, String ownerId) {
@@ -346,19 +443,176 @@ public class FileStorageService {
             return;
         }
 
+        // Section 3: Safe reference-aware deletion across application entities
+        ReferenceCheckResult refCheck = checkEntityReferences(id, storedFile.getStoragePath());
+        if (refCheck != ReferenceCheckResult.NOT_REFERENCED) {
+            log.info("Preserving stored file {}: reference check status is {} (protected)", id, refCheck);
+            return;
+        }
+
         String storagePath = storedFile.getStoragePath();
-        storedFileRepository.delete(storedFile);
 
         // Check if any other records share the exact same storage path
-        if (storedFileRepository.countByStoragePath(storagePath) == 0) {
-            if (eventPublisher != null) {
-                eventPublisher.publishEvent(new StorageFilePurgeEvent(storagePath));
-            } else {
-                try {
-                    storageProvider.delete(storagePath);
-                } catch (Exception ignored) {}
+        if (storedFileRepository.countByStoragePath(storagePath) > 1) {
+            storedFileRepository.delete(storedFile);
+            return;
+        }
+
+        if (eventPublisher != null) {
+            StoredFile snapshot = new StoredFile(
+                    storedFile.getId(),
+                    storedFile.getOriginalName(),
+                    storedFile.getContentType(),
+                    storedFile.getSizeBytes(),
+                    storedFile.getCategory(),
+                    storedFile.getOwnerId(),
+                    storedFile.getStoragePath(),
+                    storedFile.getIsPublic(),
+                    storedFile.getSha256Hash(),
+                    storedFile.getRefCount()
+            );
+            snapshot.setCreatedAt(storedFile.getCreatedAt());
+            StorageFilePurgeEvent event = new StorageFilePurgeEvent(
+                    storedFile.getId(),
+                    storagePath,
+                    snapshot
+            );
+            storedFileRepository.delete(storedFile);
+            eventPublisher.publishEvent(event);
+        } else {
+            // Direct physical deletion fallback (non-transactional / eventPublisher unavailable)
+            // Attempt physical deletion FIRST; do NOT delete metadata if physical deletion fails!
+            try {
+                storageProvider.delete(storagePath);
+                storedFileRepository.delete(storedFile);
+                if (systemSettingRepository != null) {
+                    String key = "cleanup.failed." + id;
+                    if (systemSettingRepository.existsById(key)) {
+                        systemSettingRepository.deleteById(key);
+                    }
+                }
+            } catch (Exception e) {
+                log.error("Failed to delete storage file {} from provider: {}", storagePath, e.getMessage());
+                if (systemSettingRepository != null) {
+                    try {
+                        String key = "cleanup.failed." + id;
+                        String val = storagePath + "|" + e.getMessage() + "|" + java.time.OffsetDateTime.now();
+                        systemSettingRepository.save(new com.zoroacademy.entity.SystemSetting(key, val));
+                    } catch (Exception ignored) {}
+                }
+                // Do NOT delete storedFile! Metadata is preserved!
             }
         }
+    }
+
+    /**
+     * Section 3: Comprehensive Reference Check.
+     * Distinguishes REFERENCED, NOT_REFERENCED, and UNKNOWN (query failed or repository unavailable).
+     * Any failure/exception results in UNKNOWN. UNKNOWN is strictly treated as PROTECTED.
+     */
+    public ReferenceCheckResult checkEntityReferences(String fileId, String storagePath) {
+        return checkEntityReferencesExcludingSubmission(fileId, storagePath, null);
+    }
+
+    public ReferenceCheckResult checkEntityReferencesExcludingSubmission(String fileId, String storagePath, String excludeSubmissionId) {
+        if (fileId == null || fileId.isBlank()) {
+            return ReferenceCheckResult.NOT_REFERENCED;
+        }
+
+        // 1. Assessment Questions
+        if (assessmentQuestionRepository == null) {
+            log.error("Reference check failed: AssessmentQuestionRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            if (!assessmentQuestionRepository.findByMediaRefContaining(fileId).isEmpty()) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in AssessmentQuestionRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        // 2. Competition Study Materials
+        if (studyMaterialRepository == null) {
+            log.error("Reference check failed: CompetitionStudyMaterialRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            if (!studyMaterialRepository.findByStoredFileId(fileId).isEmpty()) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in CompetitionStudyMaterialRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        // 3. Competition Syllabus
+        if (syllabusRepository == null) {
+            log.error("Reference check failed: CompetitionSyllabusRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            if (!syllabusRepository.findByStoredFileId(fileId).isEmpty()) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in CompetitionSyllabusRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        // 4. Attempt Answers (Voice/Audio)
+        if (attemptAnswerRepository == null) {
+            log.error("Reference check failed: AttemptAnswerRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            if (!attemptAnswerRepository.findByVoiceFileIdOrAudioFileId(fileId, fileId).isEmpty()) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in AttemptAnswerRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        // 5. Assignment Submissions (excluding current submission being purged)
+        if (submissionRepository == null) {
+            log.error("Reference check failed: AssignmentSubmissionRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            List<com.zoroacademy.entity.AssignmentSubmission> subs = submissionRepository.findByAnyFileUrlContaining(fileId);
+            boolean referencedInOtherSub = subs.stream()
+                    .anyMatch(sub -> excludeSubmissionId == null || !java.util.Objects.equals(sub.getId(), excludeSubmissionId));
+            if (referencedInOtherSub) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in AssignmentSubmissionRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        // 6. Course Resources
+        if (courseResourceRepository == null) {
+            log.error("Reference check failed: CourseResourceRepository is unavailable (null) for fileId={}", fileId);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+        try {
+            if (!courseResourceRepository.findByFileUrlContaining(fileId).isEmpty()) {
+                return ReferenceCheckResult.REFERENCED;
+            }
+        } catch (Exception e) {
+            log.error("Database query failed in CourseResourceRepository for fileId={}: {}", fileId, e.getMessage(), e);
+            return ReferenceCheckResult.UNKNOWN;
+        }
+
+        return ReferenceCheckResult.NOT_REFERENCED;
+    }
+
+    public boolean isReferencedInApplicationEntities(String fileId, String storagePath) {
+        ReferenceCheckResult result = checkEntityReferences(fileId, storagePath);
+        // UNKNOWN must always mean PROTECTED
+        return result == ReferenceCheckResult.REFERENCED || result == ReferenceCheckResult.UNKNOWN;
     }
 
     /**

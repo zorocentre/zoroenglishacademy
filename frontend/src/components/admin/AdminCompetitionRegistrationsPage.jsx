@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { 
-  Trophy, Search, Filter, Calendar, Users, DollarSign, 
+  Trophy, Search, Filter, Calendar, Users, DollarSign, UserPlus, 
   CheckCircle2, XCircle, AlertCircle, RefreshCw, Layers, ShieldCheck, Download, Eye, EyeOff, Copy, Check, Key, X, Edit, Trash2, Edit3 
 } from 'lucide-react';
 import { 
@@ -9,11 +9,67 @@ import {
   updateCompetitionRegistration,
   deleteCompetitionRegistration,
   getRegistrationCredential,
-  resetRegistrationPassword
+  resetRegistrationPassword,
+  getOpenCompetitionsForAdmin,
+  precheckCandidateEmailAdmin,
+  createAdminCompetitionRegistration
 } from '../../api/competitionRegistrationApi';
 import { getCompetitions } from '../../api/competitionApi';
 import ConfirmModal from '../common/ConfirmModal';
 import PageLoader from '../common/PageLoader';
+import { validatePhone, sanitizePhone, SUBMIT_PHONE_ERROR } from '../../utils/phoneValidator';
+
+const GMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@gmail\.com$/i;
+
+function generateStrongPassword() {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%&*';
+  const all = upper + lower + digits + symbols;
+  const pick = (str) => {
+    if (typeof window !== 'undefined' && window.crypto && window.crypto.getRandomValues) {
+      const arr = new Uint32Array(1);
+      window.crypto.getRandomValues(arr);
+      return str[arr[0] % str.length];
+    }
+    return str[Math.floor(Math.random() * str.length)];
+  };
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  for (let i = 4; i < 10; i++) chars.push(pick(all));
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
+function getCurrentIstDateString() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function isCompetitionRegistrationOpen(comp) {
+  if (!comp) return false;
+  if (comp.lifecycleState) return comp.lifecycleState === 'ACTIVE';
+  const nowMs = Date.now();
+  if (comp.regStartAt || comp.regEndAt) {
+    const startMs = comp.regStartAt ? new Date(comp.regStartAt).getTime() : null;
+    const endMs = comp.regEndAt ? new Date(comp.regEndAt).getTime() : null;
+    if (startMs == null || Number.isNaN(startMs) || nowMs < startMs) return false;
+    if (endMs != null && !Number.isNaN(endMs) && nowMs > endMs) return false;
+    return true;
+  }
+  const today = getCurrentIstDateString();
+  const startDate = comp.regStartDate ? String(comp.regStartDate).trim().slice(0, 10) : '';
+  const endDate = comp.regEndDate ? String(comp.regEndDate).trim().slice(0, 10) : '';
+  if (!startDate || today < startDate) return false;
+  if (endDate && today > endDate) return false;
+  return true;
+}
 
 export default function AdminCompetitionRegistrationsPage() {
   const [registrations, setRegistrations] = useState([]);
@@ -46,6 +102,17 @@ export default function AdminCompetitionRegistrationsPage() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [deleteModalReg, setDeleteModalReg] = useState(null);
   const [deletingReg, setDeletingReg] = useState(false);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [showAddPreview, setShowAddPreview] = useState(false);
+  const [openCompetitions, setOpenCompetitions] = useState([]);
+  const [loadingOpenComps, setLoadingOpenComps] = useState(false);
+  const [addForm, setAddForm] = useState({
+    studentName: '', studentEmail: '', studentPhone: '', age: '', school: '', city: '', competitionId: '', discountedFee: '', password: ''
+  });
+  const [addErrors, setAddErrors] = useState({});
+  const [emailPrecheck, setEmailPrecheck] = useState({ checkedEmail: '', loading: false, existingAccountName: null, existingAccountType: null });
+  const [submittingAdd, setSubmittingAdd] = useState(false);
+  const [addSuccessMsg, setAddSuccessMsg] = useState('');
   const [paymentForm, setPaymentForm] = useState({
     razorpayOrderId: '',
     razorpayPaymentId: '',
@@ -271,6 +338,197 @@ export default function AdminCompetitionRegistrationsPage() {
     }
   };
 
+  // --- Add Candidate Handlers ---
+  const areFirstSixFieldsValid = (form) => {
+    if (!form.studentName || !form.studentName.trim()) return false;
+    if (!form.studentEmail || !GMAIL_REGEX.test(form.studentEmail.trim())) return false;
+    if (!form.studentPhone || !validatePhone(form.studentPhone.trim())) return false;
+    const ageNum = Number(form.age);
+    if (!form.age || Number.isNaN(ageNum) || !Number.isInteger(ageNum) || ageNum < 5 || ageNum > 100) return false;
+    if (!form.school || !form.school.trim()) return false;
+    if (!form.city || !form.city.trim()) return false;
+    return true;
+  };
+
+  const firstSixValid = areFirstSixFieldsValid(addForm);
+  const selectedOpenCompetition = openCompetitions.find(c => c.id === addForm.competitionId) || null;
+  const isExistingAccount = Boolean(emailPrecheck.existingAccountType);
+
+  const handleOpenAddModal = async () => {
+    setAddForm({
+      studentName: '',
+      studentEmail: '',
+      studentPhone: '',
+      age: '',
+      school: '',
+      city: '',
+      competitionId: '',
+      discountedFee: '',
+      password: generateStrongPassword()
+    });
+    setAddErrors({});
+    setEmailPrecheck({
+      checkedEmail: '',
+      loading: false,
+      existingAccountName: null,
+      existingAccountType: null
+    });
+    setShowAddPreview(false);
+    setShowAddModal(true);
+    setLoadingOpenComps(true);
+    try {
+      const res = await getOpenCompetitionsForAdmin();
+      const list = (res && res.success && Array.isArray(res.data) ? res.data : competitions)
+        .filter(isCompetitionRegistrationOpen);
+      setOpenCompetitions(list);
+    } catch {
+      setOpenCompetitions((competitions || []).filter(isCompetitionRegistrationOpen));
+    } finally {
+      setLoadingOpenComps(false);
+    }
+  };
+
+  const handleCancelAddFlow = () => {
+    setShowAddPreview(false);
+    setShowAddModal(false);
+    setAddErrors({});
+  };
+
+  useEffect(() => {
+    if (!showAddModal) return;
+    const cleanEmail = addForm.studentEmail.trim().toLowerCase();
+    if (!GMAIL_REGEX.test(cleanEmail)) {
+      if (emailPrecheck.checkedEmail) {
+        setEmailPrecheck({
+          checkedEmail: '',
+          loading: false,
+          existingAccountName: null,
+          existingAccountType: null
+        });
+      }
+      return;
+    }
+    if (cleanEmail === emailPrecheck.checkedEmail) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setEmailPrecheck(prev => ({ ...prev, loading: true }));
+      try {
+        const res = await precheckCandidateEmailAdmin(cleanEmail);
+        if (!cancelled) {
+          const info = res?.data || {};
+          setEmailPrecheck({
+            checkedEmail: cleanEmail,
+            loading: false,
+            existingAccountName: info.existingAccountName || null,
+            existingAccountType: info.existingAccountType || null
+          });
+          if (!info.existingAccountType && !addForm.password) {
+            setAddForm(prev => ({ ...prev, password: prev.password || generateStrongPassword() }));
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setEmailPrecheck({
+            checkedEmail: cleanEmail,
+            loading: false,
+            existingAccountName: null,
+            existingAccountType: null
+          });
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showAddModal, addForm.studentEmail]);
+
+  const validateAddForm = () => {
+    const errors = {};
+    if (!addForm.studentName.trim()) {
+      errors.studentName = 'Participant name is required.';
+    }
+    const cleanEmail = addForm.studentEmail.trim();
+    if (!cleanEmail || !GMAIL_REGEX.test(cleanEmail)) {
+      errors.studentEmail = 'Please enter a valid Gmail address (e.g. name@gmail.com).';
+    }
+    if (!addForm.studentPhone.trim() || !validatePhone(addForm.studentPhone.trim())) {
+      errors.studentPhone = SUBMIT_PHONE_ERROR;
+    }
+    const ageNum = Number(addForm.age);
+    if (!addForm.age || Number.isNaN(ageNum) || !Number.isInteger(ageNum) || ageNum < 5 || ageNum > 100) {
+      errors.age = 'Please enter a valid age between 5 and 100.';
+    }
+    if (!addForm.school.trim()) {
+      errors.school = 'School / Institution is required.';
+    }
+    if (!addForm.city.trim()) {
+      errors.city = 'City is required.';
+    }
+    if (!addForm.competitionId || !selectedOpenCompetition) {
+      errors.competitionId = 'Please select an open competition.';
+    }
+    if (addForm.discountedFee === '' || addForm.discountedFee === null || Number.isNaN(Number(addForm.discountedFee))) {
+      errors.discountedFee = 'Please enter a valid competition fee.';
+    } else if (Number(addForm.discountedFee) < 0) {
+      errors.discountedFee = 'Competition fee cannot be negative.';
+    }
+    if (!isExistingAccount) {
+      const pwd = addForm.password.trim();
+      if (!pwd || pwd.length < 8) {
+        errors.password = 'Password must be at least 8 characters.';
+      }
+    }
+    setAddErrors(errors);
+    return Object.keys(errors).length === 0;
+  };
+
+  const handleOpenPreview = (e) => {
+    e.preventDefault();
+    if (!validateAddForm()) return;
+    setShowAddPreview(true);
+  };
+
+  const handleFinalConfirmAdd = async () => {
+    if (!validateAddForm()) {
+      setShowAddPreview(false);
+      return;
+    }
+    setSubmittingAdd(true);
+    setAddErrors({});
+    try {
+      const payload = {
+        competitionId: addForm.competitionId,
+        studentName: addForm.studentName.trim(),
+        studentEmail: addForm.studentEmail.trim().toLowerCase(),
+        studentPhone: sanitizePhone(addForm.studentPhone.trim()),
+        age: parseInt(addForm.age, 10),
+        school: addForm.school.trim(),
+        city: addForm.city.trim(),
+        discountedFee: Number(Number(addForm.discountedFee).toFixed(2)),
+        ...(isExistingAccount ? {} : { password: addForm.password.trim() })
+      };
+      const res = await createAdminCompetitionRegistration(payload);
+      if (res && res.success) {
+        setShowAddPreview(false);
+        setShowAddModal(false);
+        setAddSuccessMsg(`Registered ${payload.studentName} for ${selectedOpenCompetition?.title || 'competition'} (₹${payload.discountedFee}).`);
+        setTimeout(() => setAddSuccessMsg(''), 5000);
+        await loadData();
+      } else {
+        setShowAddPreview(false);
+        setAddErrors({ form: res?.message || 'Failed to register candidate.' });
+      }
+    } catch (err) {
+      setShowAddPreview(false);
+      setAddErrors({ form: err?.message || 'Failed to register candidate.' });
+    } finally {
+      setSubmittingAdd(false);
+    }
+  };
+
   const filteredRegistrations = registrations.filter(r => {
     const matchesSearch = !searchTerm || (
       r.studentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -326,7 +584,26 @@ export default function AdminCompetitionRegistrationsPage() {
             Track participant registrations, online Razorpay transactions, and competition revenue.
           </p>
         </div>
+        <button
+          type="button"
+          onClick={handleOpenAddModal}
+          className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#0F52BA] hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-xs transition-colors cursor-pointer self-start sm:self-auto"
+        >
+          <UserPlus className="w-4 h-4" />
+          <span>Add Candidates</span>
+        </button>
       </div>
+      {addSuccessMsg && (
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{addSuccessMsg}</span>
+          </div>
+          <button type="button" onClick={() => setAddSuccessMsg('')} className="text-emerald-600 hover:text-emerald-800 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1046,6 +1323,408 @@ export default function AdminCompetitionRegistrationsPage() {
         confirmText="Delete Registration"
         cancelText="Keep"
       />
+
+      {/* ADD CANDIDATE MODAL */}
+      {showAddModal && !showAddPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-xl w-full p-6 shadow-2xl relative space-y-4 text-xs max-h-[90dvh] overflow-y-auto">
+            <button
+              type="button"
+              onClick={handleCancelAddFlow}
+              className="absolute top-4 right-4 p-2 min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-400 hover:text-slate-700 bg-slate-100 rounded-full cursor-pointer"
+              aria-label="Close Add Candidate modal"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center space-x-2 text-[#0F52BA]">
+              <UserPlus className="w-5 h-5" />
+              <h3 className="text-lg font-black text-slate-900">Add Candidate</h3>
+            </div>
+
+            <p className="text-slate-500 text-xs">
+              Manually register a candidate with a discounted competition fee. Complete and validate all six candidate details to unlock competition selection.
+            </p>
+
+            {addErrors.form && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl font-bold flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{addErrors.form}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleOpenPreview} className="space-y-3" noValidate>
+              {/* 1. Participant Name * */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Participant Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={addForm.studentName}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAddForm(prev => ({ ...prev, studentName: val }));
+                    setAddErrors(prev => ({ ...prev, studentName: undefined, form: undefined }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                  placeholder="Enter participant full name"
+                />
+                {addErrors.studentName && (
+                  <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.studentName}</p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* 2. Email (Gmail) * */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Email (Gmail) *
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={addForm.studentEmail}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAddForm(prev => ({ ...prev, studentEmail: val }));
+                      setAddErrors(prev => ({ ...prev, studentEmail: undefined, form: undefined }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                    placeholder="name@gmail.com"
+                  />
+                  {addErrors.studentEmail && (
+                    <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.studentEmail}</p>
+                  )}
+                </div>
+
+                {/* 3. Mobile Phone (10 Digits) * */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Mobile Phone (10 Digits) *
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    maxLength={10}
+                    value={addForm.studentPhone}
+                    onChange={(e) => {
+                      const val = sanitizePhone(e.target.value);
+                      setAddForm(prev => ({ ...prev, studentPhone: val }));
+                      setAddErrors(prev => ({ ...prev, studentPhone: undefined, form: undefined }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                    placeholder="10-digit mobile number"
+                  />
+                  {addErrors.studentPhone && (
+                    <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.studentPhone}</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {/* 4. Age * */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Age *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min="5"
+                    max="100"
+                    value={addForm.age}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAddForm(prev => ({ ...prev, age: val }));
+                      setAddErrors(prev => ({ ...prev, age: undefined, form: undefined }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                    placeholder="e.g. 14"
+                  />
+                  {addErrors.age && (
+                    <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.age}</p>
+                  )}
+                </div>
+
+                {/* 5. School / Institution * */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    School / Institution *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={addForm.school}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAddForm(prev => ({ ...prev, school: val }));
+                      setAddErrors(prev => ({ ...prev, school: undefined, form: undefined }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                    placeholder="School / Institution"
+                  />
+                  {addErrors.school && (
+                    <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.school}</p>
+                  )}
+                </div>
+
+                {/* 6. City * */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    City *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={addForm.city}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAddForm(prev => ({ ...prev, city: val }));
+                      setAddErrors(prev => ({ ...prev, city: undefined, form: undefined }));
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                    placeholder="City"
+                  />
+                  {addErrors.city && (
+                    <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.city}</p>
+                  )}
+                </div>
+              </div>
+
+              {/* 7. Competition * */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Competition *
+                </label>
+                <select
+                  disabled={!firstSixValid || loadingOpenComps}
+                  value={addForm.competitionId}
+                  onChange={(e) => {
+                    const compId = e.target.value;
+                    const comp = openCompetitions.find(c => c.id === compId);
+                    setAddForm(prev => ({
+                      ...prev,
+                      competitionId: compId,
+                      discountedFee: comp ? String(Number(comp.registrationFee || 0)) : ''
+                    }));
+                    setAddErrors(prev => ({ ...prev, competitionId: undefined, discountedFee: undefined, form: undefined }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs bg-white disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                >
+                  <option value="">
+                    {!firstSixValid
+                      ? 'Complete and validate all 6 candidate fields above first'
+                      : loadingOpenComps
+                      ? 'Loading open competitions...'
+                      : openCompetitions.length === 0
+                      ? 'No competitions currently open for registration'
+                      : 'Select an open competition'}
+                  </option>
+                  {openCompetitions.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title || c.name} (Fee: ₹{Number(c.registrationFee || 0).toLocaleString('en-IN')})
+                    </option>
+                  ))}
+                </select>
+                {addErrors.competitionId && (
+                  <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.competitionId}</p>
+                )}
+              </div>
+
+              {/* 8. Competition Fee */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] font-bold text-slate-700">
+                    Competition Fee (₹) *
+                  </label>
+                  {selectedOpenCompetition && (
+                    <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-lg">
+                      Original Competition Fee: ₹{Number(selectedOpenCompetition.registrationFee || 0).toLocaleString('en-IN')}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  disabled={!selectedOpenCompetition}
+                  value={addForm.discountedFee}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAddForm(prev => ({ ...prev, discountedFee: val }));
+                    setAddErrors(prev => ({ ...prev, discountedFee: undefined, form: undefined }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold text-xs disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                  placeholder={selectedOpenCompetition ? 'Enter discounted registration fee (₹)' : 'Select a competition first'}
+                />
+                {addErrors.discountedFee && (
+                  <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.discountedFee}</p>
+                )}
+              </div>
+
+              {/* Account / Password Section */}
+              {GMAIL_REGEX.test(addForm.studentEmail.trim()) && (
+                <div className="p-3.5 rounded-2xl border bg-slate-50 border-slate-200 space-y-2">
+                  {emailPrecheck.loading ? (
+                    <div className="text-[11px] text-slate-500 font-semibold">Checking existing student account...</div>
+                  ) : isExistingAccount ? (
+                    <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 font-semibold">
+                      Existing {emailPrecheck.existingAccountType?.toLowerCase()} account found ({emailPrecheck.existingAccountName}). This candidate will reuse their existing account and password without any password reset.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="block text-[11px] font-bold text-slate-700">
+                          Generated Candidate Password (Editable) *
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setAddForm(prev => ({ ...prev, password: generateStrongPassword() }))}
+                          className="text-[11px] text-blue-600 hover:underline font-bold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Regenerate</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={addForm.password}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAddForm(prev => ({ ...prev, password: val }));
+                          setAddErrors(prev => ({ ...prev, password: undefined }));
+                        }}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold text-xs bg-white focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 outline-none"
+                        placeholder="Minimum 8 characters"
+                      />
+                      <p className="text-[10px] text-slate-500">
+                        You may keep this generated password or edit it before confirming. It will be hashed securely and sent to the candidate&apos;s email.
+                      </p>
+                      {addErrors.password && (
+                        <p className="text-[10px] text-rose-600 font-bold mt-0.5">{addErrors.password}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={handleCancelAddFlow}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-[#0F52BA] hover:bg-blue-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+                >
+                  Confirm Registration
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* PREVIEW REGISTRATION DIALOG */}
+      {showAddModal && showAddPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 text-xs max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center space-x-2 text-[#0F52BA]">
+              <ShieldCheck className="w-5 h-5" />
+              <h3 className="text-lg font-black text-slate-900">Preview Candidate Registration</h3>
+            </div>
+
+            <p className="text-slate-500 text-xs">
+              Please review all candidate details, fee, and credentials before final confirmation.
+            </p>
+
+            <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2 text-slate-700 font-semibold">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Participant Name:</span>
+                <span className="font-bold text-slate-900 text-right">{addForm.studentName.trim()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Email:</span>
+                <span className="font-bold text-slate-900 text-right">{addForm.studentEmail.trim().toLowerCase()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Mobile Number:</span>
+                <span className="font-bold text-slate-900 text-right">{sanitizePhone(addForm.studentPhone.trim())}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Age:</span>
+                <span className="font-bold text-slate-900 text-right">{addForm.age}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">School / Institution:</span>
+                <span className="font-bold text-slate-900 text-right">{addForm.school.trim()}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">City:</span>
+                <span className="font-bold text-slate-900 text-right">{addForm.city.trim()}</span>
+              </div>
+              <div className="border-t border-slate-200 pt-2 mt-2 flex justify-between gap-2">
+                <span className="text-slate-500">Selected Competition:</span>
+                <span className="font-bold text-slate-900 text-right">{selectedOpenCompetition?.title || selectedOpenCompetition?.name}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Original Competition Fee:</span>
+                <span className="font-bold text-slate-700 text-right">
+                  ₹{Number(selectedOpenCompetition?.registrationFee || 0).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Discounted Registration Fee:</span>
+                <span className="font-black text-emerald-700 text-right">
+                  ₹{Number(addForm.discountedFee || 0).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="border-t border-slate-200 pt-2 mt-2 flex justify-between gap-2 items-center">
+                <span className="text-slate-500">Account Password:</span>
+                {isExistingAccount ? (
+                  <span className="text-emerald-700 font-bold text-right">Existing account reused (unchanged)</span>
+                ) : (
+                  <span className="font-mono font-bold text-slate-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                    {addForm.password.trim()}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={submittingAdd}
+                onClick={() => setShowAddPreview(false)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+              >
+                Edit Details
+              </button>
+              <button
+                type="button"
+                disabled={submittingAdd}
+                onClick={handleCancelAddFlow}
+                className="px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submittingAdd}
+                onClick={handleFinalConfirmAdd}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+              >
+                {submittingAdd ? 'Registering...' : 'Confirm Registration'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
